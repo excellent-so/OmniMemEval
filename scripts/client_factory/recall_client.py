@@ -10,11 +10,11 @@ serves as a private home and state folder for the engine, so one user's search n
 user's sessions.
 
 - ``add`` writes one session as one session log in that home, in the JSON Lines shape Recall reads
-  from Claude Code (one line per message: role, text, time). Each message keeps its ``chat_time``;
-  messages that share a time are spaced 1 ms apart so their order survives. Empty messages are
-  skipped. Nothing is indexed yet.
-- ``search`` first runs ``excellent-engine recall ingest`` until it reports nothing left, if anything
-  was added since the last search, then ``excellent-engine recall context`` with the question
+  from Claude Code (one line per message: role, text, time), then runs ``excellent-engine recall
+  ingest`` until it reports nothing left, so the session is searchable when ``add`` returns. Each
+  message keeps its ``chat_time``; messages that share a time are spaced 1 ms apart so their order
+  survives. Empty messages are skipped.
+- ``search`` runs ``excellent-engine recall context`` with the question
   verbatim, ``--scope all`` and ``--as-of`` one day after the newest stored message (a question is
   asked just after the history it is about). The packet text is returned as one block. The
   harness's ``top_k`` is not passed: the token budget decides how much comes back.
@@ -176,6 +176,7 @@ class RecallClient:
             meta["last"] = _iso(last) if last else None
             meta["dirty"] = True
             meta_path.write_text(json.dumps(meta))
+            self._ingest(place)
         return {"messages": len(lines), "session": sid}
 
     def _ingest(self, place: Path) -> None:
@@ -210,7 +211,7 @@ class RecallClient:
         if not (place / "meta.json").exists():
             return []
         with self._lock(user_id), self._FileLock(place / ".lock"):
-            self._ingest(place)
+            self._ingest(place)  # only if an earlier add stopped before its session was indexed
             reply = self.run(place, *self.context_args(query, self.as_of_value(place)))
         text = reply.get("text") or ""
         return [text] if text.strip() else []

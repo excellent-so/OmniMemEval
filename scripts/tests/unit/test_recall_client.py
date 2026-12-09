@@ -138,7 +138,7 @@ class TestRecallClient(unittest.TestCase):
         self.assertEqual([r["timestamp"] for r in rows],
                          ["2024-03-01T00:00:00.000Z", "2024-03-01T00:00:00.001Z", "2024-03-01T00:00:00.002Z"])
         self.assertEqual(rows[0]["message"]["content"], msgs[0]["content"])
-        self.assertEqual(self.calls(client, "user-a"), [], "add must not call the engine")
+        self.assertEqual(self.calls(client, "user-a"), [["ingest"]], "add indexes its session")
 
     def test_add_same_session_twice_raises(self):
         client = RecallClient()
@@ -155,15 +155,15 @@ class TestRecallClient(unittest.TestCase):
 
     # ── search ─────────────────────────────────────────────────────────
 
-    def test_search_ingests_once_then_asks_for_context(self):
+    def test_search_asks_for_context_with_as_of(self):
         client = RecallClient()
         client.add([{"role": "user", "content": "My cat is Pumpernickel", "chat_time": "2024-03-01T10:00:00+00:00"}], "u", session_key="s0")
         client.add([{"role": "user", "content": "I run in Kyoto", "chat_time": "2024-03-05T09:30:00+00:00"}], "u", session_key="s1")
         self.assertEqual(client.search("Where do I run?", "u", 20), ["I run in Kyoto"])
         self.assertEqual(client.search("What is my cat called? Pumpernickel?", "u", 20), ["My cat is Pumpernickel"])
         calls = self.calls(client, "u")
-        self.assertEqual([c[0] for c in calls], ["ingest", "context", "context"])
-        self.assertEqual(calls[1], ["context", "--query=Where do I run?", "--scope", "all",
+        self.assertEqual([c[0] for c in calls], ["ingest", "ingest", "context", "context"])
+        self.assertEqual(calls[2], ["context", "--query=Where do I run?", "--scope", "all",
                                     "--as-of", "2024-03-06T09:30:00.000Z"])
 
     def test_new_session_after_search_is_indexed(self):
@@ -206,14 +206,16 @@ class TestRecallClient(unittest.TestCase):
     def test_engine_failure_raises(self):
         client = RecallClient()
         client.add([{"role": "user", "content": "alpha"}], "u", session_key="s0")
-        self.engine.with_name("FAIL").write_text("ingest")
-        with self.assertRaisesRegex(RuntimeError, "recall ingest failed"):
-            client.search("alpha", "u")
         self.engine.with_name("FAIL").write_text("context")
         with self.assertRaisesRegex(RuntimeError, "planted failure"):
             client.search("alpha", "u")
+        self.engine.with_name("FAIL").write_text("ingest")
+        with self.assertRaisesRegex(RuntimeError, "recall ingest failed"):
+            client.add([{"role": "user", "content": "alpha beta"}], "u", session_key="s1")
+        with self.assertRaisesRegex(RuntimeError, "recall ingest failed"):
+            client.search("beta", "u")
         self.engine.with_name("FAIL").unlink()
-        self.assertEqual(client.search("alpha", "u"), ["alpha"])
+        self.assertEqual(client.search("beta", "u"), ["alpha beta"], "an unindexed session is indexed at search")
 
 
 if __name__ == "__main__":
