@@ -26,10 +26,16 @@ FAKE = textwrap.dedent(r'''
     #!PYTHON
     import json, os, pathlib, sys
     args = sys.argv[1:]
+    if args[-1] == "--help":
+        print("recall context [--as-of <date>]" + ("" if pathlib.Path(sys.argv[0]).with_name("NO_ASKED_AT").exists() else " [--asked-at <date>]"))
+        sys.exit(0)
     assert args[0] == "recall" and args[-1] == "--json", args
     sub, rest = args[1], args[2:-1]
     state = pathlib.Path(os.environ["EXCELLENT_STATE_DIR"])
     home = pathlib.Path(os.environ["HOME"])
+    if "--help" in rest:
+        print("recall context [--as-of <date>]" + (" [--asked-at <date>]" if not (state / "NO_ASKED_AT").exists() else ""))
+        sys.exit(0)
     calls = state / "calls.jsonl"
     with calls.open("a") as f:
         f.write(json.dumps([sub] + rest) + "\n")
@@ -165,6 +171,29 @@ class TestRecallClient(unittest.TestCase):
         self.assertEqual([c[0] for c in calls], ["ingest", "ingest", "context", "context"])
         self.assertEqual(calls[2], ["context", "--query=Where do I run?", "--scope", "all",
                                     "--as-of", "2024-03-06T09:30:00.000Z"])
+
+    def test_question_date_is_passed_as_asked_at(self):
+        client = RecallClient()
+        client.add([{"role": "user", "content": "alpha", "chat_time": "2024-03-01T00:00:00+00:00"}], "u", session_key="s0")
+        client.search("alpha", "u", 20, question_date="2024/02/20 (Tue) 09:15")
+        self.assertEqual(self.calls(client, "u")[-1], ["context", "--query=alpha", "--scope", "all",
+                         "--as-of", "2024-03-02T00:00:00.000Z", "--asked-at", "2024-02-20T09:15:00.000Z"])
+        self.assertEqual(DEFAULT_SEARCH_DISPATCH["recall"](client, "alpha", "u", 20, question_date="2024/02/20 (Tue) 09:15")[3], "alpha")
+
+    def test_engine_without_asked_at_or_opt_out_keeps_old_behavior(self):
+        old = ["context", "--query=alpha", "--scope", "all", "--as-of", "2024-03-02T00:00:00.000Z"]
+        client = RecallClient()
+        client.add([{"role": "user", "content": "alpha", "chat_time": "2024-03-01T00:00:00+00:00"}], "u", session_key="s0")
+        (self.engine.with_name("NO_ASKED_AT")).write_text("")
+        client.search("alpha", "u", 20, question_date="2024/02/20 (Tue) 09:15")
+        self.assertEqual(self.calls(client, "u")[-1], old)
+        self.engine.with_name("NO_ASKED_AT").unlink()
+        os.environ["RECALL_ASKED_AT"] = "off"
+        off = RecallClient()
+        off.search("alpha", "u", 20, question_date="2024/02/20 (Tue) 09:15")
+        self.assertEqual(self.calls(off, "u")[-1], old)
+        client.search("alpha", "u", 20, question_date="not a date")  # unreadable date: no flag
+        self.assertEqual(self.calls(client, "u")[-1], old)
 
     def test_new_session_after_search_is_indexed(self):
         client = RecallClient()

@@ -18,6 +18,10 @@ user's sessions.
   verbatim, ``--scope all`` and ``--as-of`` one day after the newest stored message (a question is
   asked just after the history it is about). The packet text is returned as one block. The
   harness's ``top_k`` is not passed: the token budget decides how much comes back.
+- When the harness supplies the question's own date (LongMemEval ``question_date``), ``search`` also
+  passes it as ``--asked-at`` if this engine has that option. It sets when the question is asked
+  (the packet's question date and day counts) and does not change which history is visible: that
+  stays ``--as-of``. An engine without ``--asked-at``, or ``RECALL_ASKED_AT=off``, behaves as before.
 - ``delete`` removes the user's folder.
 
 Configurable env vars:
@@ -25,6 +29,9 @@ Configurable env vars:
     RECALL_WORK_DIR         - folder for the per-user homes and indexes (required)
     RECALL_BUDGET           - ``--budget`` in tokens; unset, the engine's default (25,000)
     RECALL_AS_OF            - ``last+1d`` (default) or ``now``: the engine's own clock
+    RECALL_ASKED_AT         - ``question`` (default) or ``off``: with ``question`` and an engine that has
+                              ``--asked-at``, the question's own date (LongMemEval ``question_date``) is
+                              passed as ``--asked-at``; ``--as-of`` still decides which history is visible
     RECALL_TIMEOUT_SECONDS  - per engine call (default 1800)
 """
 
@@ -38,6 +45,7 @@ import re
 import shutil
 import subprocess
 import threading
+from functools import cached_property
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -45,6 +53,8 @@ from .base_client import env_float, env_str, require_env
 
 _SAFE = re.compile(r"[^A-Za-z0-9._-]+")
 _FALLBACK_TIME = datetime(2000, 1, 1, tzinfo=timezone.utc)
+# LongMemEval question_date, e.g. "2023/04/10 (Mon) 23:07"; ISO forms are read by _parse_time.
+_LME_DATE = re.compile(r"^\s*(\d{4})/(\d{2})/(\d{2})(?:\s*\([A-Za-z]{3}\))?(?:\s+(\d{2}):(\d{2})(?::(\d{2}))?)?\s*$")
 
 
 def _name(value: str) -> str:
@@ -68,6 +78,21 @@ def _iso(when: datetime) -> str:
     return when.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+def question_time(value) -> str | None:
+    """The question's own date as an ISO UTC time, or None when it is missing or unreadable."""
+    if not value:
+        return None
+    m = _LME_DATE.match(str(value))
+    if m:
+        y, mo, d, h, mi, sec = (int(g) if g else 0 for g in m.groups())
+        try:
+            return _iso(datetime(y, mo, d, h, mi, sec, tzinfo=timezone.utc))
+        except ValueError:
+            return None
+    when = _parse_time(value)
+    return _iso(when) if when else None
+
+
 class RecallClient:
     def __init__(self):
         self.engine = require_env("RECALL_ENGINE")
@@ -81,6 +106,9 @@ class RecallClient:
         self.as_of = env_str("RECALL_AS_OF", "last+1d")
         if self.as_of not in ("last+1d", "now"):
             raise ValueError("RECALL_AS_OF must be last+1d or now")
+        self.asked_at_mode = env_str("RECALL_ASKED_AT", "question")
+        if self.asked_at_mode not in ("question", "off"):
+            raise ValueError("RECALL_ASKED_AT must be question or off")
         self.timeout = env_float("RECALL_TIMEOUT_SECONDS", 1800.0, min_value=1)
         self._locks: dict[str, threading.Lock] = {}
         self._guard = threading.Lock()
@@ -198,21 +226,39 @@ class RecallClient:
         last = _parse_time(json.loads((place / "meta.json").read_text()).get("last"))
         return _iso(last + timedelta(days=1)) if last else None
 
-    def context_args(self, query: str, as_of: str | None) -> list[str]:
+    @cached_property
+    def has_asked_at(self) -> bool:
+        """Whether this engine's ``recall context`` has ``--asked-at`` (checked once, from its help)."""
+        try:
+            proc = subprocess.run(
+                [self.engine, "recall", "context", "--help"], cwd=self.root if self.root.is_dir() else None,
+                env={"PATH": "/usr/bin:/bin", "TZ": "UTC", "LANG": "C.UTF-8"},
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return "--asked-at" in (proc.stdout + proc.stderr)
+
+    def context_args(self, query: str, as_of: str | None, asked_at: str | None = None) -> list[str]:
         args = ["context", "--query=" + query, "--scope", "all"]
         if as_of:
             args += ["--as-of", as_of]
+        if asked_at:
+            args += ["--asked-at", asked_at]
         if self.budget:
             args += ["--budget", str(self.budget)]
         return args
 
-    def search(self, query, user_id, top_k=20, **_kw):
+    def search(self, query, user_id, top_k=20, question_date=None, **_kw):
         place = self.place(user_id)
         if not (place / "meta.json").exists():
             return []
         with self._lock(user_id), self._FileLock(place / ".lock"):
             self._ingest(place)  # only if an earlier add stopped before its session was indexed
-            reply = self.run(place, *self.context_args(query, self.as_of_value(place)))
+            asked_at = question_time(question_date) if self.asked_at_mode == "question" else None
+            if asked_at and not self.has_asked_at:
+                asked_at = None  # older engine: date the question by --as-of, as before
+            reply = self.run(place, *self.context_args(query, self.as_of_value(place), asked_at))
         text = reply.get("text") or ""
         return [text] if text.strip() else []
 
