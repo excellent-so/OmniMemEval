@@ -178,6 +178,23 @@ def hindsight_search(client: Any, query: str, user_id: str, top_k: int, *,
         return context, duration_ms, None, raw_context
 
 
+def excellent_search(
+    client: Any,
+    query: str,
+    user_id: str,
+    top_k: int,
+    *,
+    question_date: str | None = None,
+    **_kw: Any,
+) -> tuple[str, float, None, str]:
+    """Excellent search. *question_date* (LongMemEval) is passed on so the engine can date the question."""
+    start = time()
+    results = client.search(query, user_id, top_k, question_date=question_date)
+    context, raw_context = format_search_context(results)
+    duration_ms = (time() - start) * 1000
+    return context, duration_ms, None, raw_context
+
+
 # ── Default dispatch table ───────────────────────────────────────────────────
 
 DEFAULT_SEARCH_DISPATCH = {
@@ -202,7 +219,7 @@ DEFAULT_SEARCH_DISPATCH = {
     "threadatlas": generic_text_search,
     "cachly": generic_text_search,
     "cpersona": generic_text_search,
-    "excellent": generic_text_search,
+    "excellent": excellent_search,
 }
 
 

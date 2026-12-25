@@ -24,8 +24,23 @@ Configurable env vars:
     EXCELLENT_ENGINE           - path to the ``excellent-engine`` program (required)
     EXCELLENT_WORK_DIR         - folder for the per-user homes and indexes (required)
     EXCELLENT_BUDGET           - ``--budget`` in tokens; unset, the engine's default (25,000)
-    EXCELLENT_AS_OF            - ``last+1d`` (default) or ``now``: the engine's own clock
+    EXCELLENT_AS_OF            - which history the question may see (``--as-of``):
+                                 ``last+1d`` (default): one day after the newest stored message
+                                 ``now``: the engine's own clock
+                                 ``question``: the question's own date and time (LongMemEval ``question_date``)
+                                 ``question-eod``: the end (23:59:59 UTC) of the question's own day
+                                 Both ``question`` modes fall back to ``last+1d`` when the harness gives no
+                                 question date (BEAM has none) and fail on a date that cannot be read.
+    EXCELLENT_ASKED_AT         - ``off`` (default) or ``question``: with ``question`` and an engine that has
+                                 ``--asked-at``, the question's own date is also passed as ``--asked-at`` (it
+                                 sets when the question is asked, not which history is visible)
     EXCELLENT_TIMEOUT_SECONDS  - per engine call (default 1800)
+
+The engine runs with a scrubbed environment. Exactly one thing crosses it: every other ``EXCELLENT_*``
+variable set when the harness starts (this includes ``EXCELLENT_RECALL_*`` feature flags) is passed to the
+engine unchanged, so default-off engine flags can be switched on for a run. The names above, and the
+folder variables the adapter sets itself, never pass through from the outside. What was passed is written
+to ``<EXCELLENT_WORK_DIR>/engine-env.json`` so a run records its flags.
 """
 
 from __future__ import annotations
@@ -38,6 +53,7 @@ import re
 import shutil
 import subprocess
 import threading
+from functools import cached_property
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -45,6 +61,15 @@ from .base_client import env_float, env_str, require_env
 
 _SAFE = re.compile(r"[^A-Za-z0-9._-]+")
 _FALLBACK_TIME = datetime(2000, 1, 1, tzinfo=timezone.utc)
+# LongMemEval question_date, e.g. "2023/04/10 (Mon) 23:07"; ISO forms are read by _parse_time.
+_LME_DATE = re.compile(r"^\s*(\d{4})/(\d{2})/(\d{2})(?:\s*\([A-Za-z]{3}\))?(?:\s+(\d{2}):(\d{2})(?::(\d{2}))?)?\s*$")
+AS_OF_MODES = ("last+1d", "now", "question", "question-eod")
+# Outside variables that cross the environment scrub: this prefix only, minus the names the adapter owns.
+PASSTHROUGH_PREFIX = "EXCELLENT_"
+ADAPTER_OWNED = frozenset({
+    "EXCELLENT_ENGINE", "EXCELLENT_WORK_DIR", "EXCELLENT_BUDGET", "EXCELLENT_AS_OF", "EXCELLENT_ASKED_AT",
+    "EXCELLENT_TIMEOUT_SECONDS", "EXCELLENT_HOME_OVERRIDE", "EXCELLENT_STATE_DIR", "EXCELLENT_DATA_DIR",
+})
 
 
 def _name(value: str) -> str:
@@ -68,6 +93,27 @@ def _iso(when: datetime) -> str:
     return when.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+def question_time(value) -> datetime | None:
+    """The question's own date as a UTC time, or None when it is missing; ValueError when it cannot be read."""
+    if not value:
+        return None
+    m = _LME_DATE.match(str(value))
+    if m:
+        y, mo, d, h, mi, sec = (int(g) if g else 0 for g in m.groups())
+        return datetime(y, mo, d, h, mi, sec, tzinfo=timezone.utc)  # ValueError on an impossible date
+    when = _parse_time(value)
+    if when is None:
+        raise ValueError(f"excellent: cannot read the question date {value!r}")
+    return when.astimezone(timezone.utc)
+
+
+def passthrough_env(source=None) -> dict:
+    """The outside ``EXCELLENT_*`` variables that reach the engine (allow-list by prefix)."""
+    source = os.environ if source is None else source
+    return {k: v for k, v in sorted(source.items())
+            if k.startswith(PASSTHROUGH_PREFIX) and k not in ADAPTER_OWNED}
+
+
 class ExcellentClient:
     def __init__(self):
         self.engine = require_env("EXCELLENT_ENGINE")
@@ -79,8 +125,16 @@ class ExcellentClient:
             raise ValueError("EXCELLENT_BUDGET must be a positive whole number of tokens")
         self.budget = int(budget) if budget else None
         self.as_of = env_str("EXCELLENT_AS_OF", "last+1d")
-        if self.as_of not in ("last+1d", "now"):
-            raise ValueError("EXCELLENT_AS_OF must be last+1d or now")
+        if self.as_of not in AS_OF_MODES:
+            raise ValueError("EXCELLENT_AS_OF must be one of " + ", ".join(AS_OF_MODES))
+        self.asked_at_mode = env_str("EXCELLENT_ASKED_AT", "off")
+        if self.asked_at_mode not in ("off", "question"):
+            raise ValueError("EXCELLENT_ASKED_AT must be off or question")
+        self.passthrough = passthrough_env()
+        self.root.mkdir(parents=True, exist_ok=True)
+        (self.root / "engine-env.json").write_text(json.dumps(
+            {"passed_to_engine": self.passthrough, "as_of": self.as_of, "asked_at": self.asked_at_mode,
+             "budget": self.budget}, indent=1, sort_keys=True))
         self.timeout = env_float("EXCELLENT_TIMEOUT_SECONDS", 1800.0, min_value=1)
         self._locks: dict[str, threading.Lock] = {}
         self._guard = threading.Lock()
@@ -95,6 +149,7 @@ class ExcellentClient:
         for d in dirs.values():
             d.mkdir(parents=True, exist_ok=True)
         return {
+            **self.passthrough,
             "PATH": "/usr/bin:/bin", "TZ": "UTC", "LANG": "C.UTF-8",
             "HOME": str(dirs["home"]), "EXCELLENT_HOME_OVERRIDE": str(dirs["home"]),
             "EXCELLENT_STATE_DIR": str(dirs["state"]), "EXCELLENT_DATA_DIR": str(dirs["data"]),
@@ -192,27 +247,53 @@ class ExcellentClient:
         meta["dirty"] = False
         meta_path.write_text(json.dumps(meta))
 
-    def as_of_value(self, place: Path) -> str | None:
+    def as_of_value(self, place: Path, question_date=None) -> str | None:
         if self.as_of == "now":
             return None
+        if self.as_of in ("question", "question-eod"):
+            asked = question_time(question_date)
+            if asked is not None:
+                if self.as_of == "question-eod":
+                    asked = asked.replace(hour=23, minute=59, second=59, microsecond=0)
+                return _iso(asked)
         last = _parse_time(json.loads((place / "meta.json").read_text()).get("last"))
         return _iso(last + timedelta(days=1)) if last else None
 
-    def context_args(self, query: str, as_of: str | None) -> list[str]:
+    @cached_property
+    def has_asked_at(self) -> bool:
+        """Whether this engine's ``recall context`` has ``--asked-at`` (checked once, from its help)."""
+        try:
+            proc = subprocess.run(
+                [self.engine, "recall", "context", "--help"], cwd=self.root,
+                env={**self.passthrough, "PATH": "/usr/bin:/bin", "TZ": "UTC", "LANG": "C.UTF-8"},
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return "--asked-at" in (proc.stdout + proc.stderr)
+
+    def context_args(self, query: str, as_of: str | None, asked_at: str | None = None) -> list[str]:
         args = ["context", "--query=" + query, "--scope", "all"]
         if as_of:
             args += ["--as-of", as_of]
+        if asked_at:
+            args += ["--asked-at", asked_at]
         if self.budget:
             args += ["--budget", str(self.budget)]
         return args
 
-    def search(self, query, user_id, top_k=20, **_kw):
+    def search(self, query, user_id, top_k=20, question_date=None, **_kw):
         place = self.place(user_id)
         if not (place / "meta.json").exists():
             return []
         with self._lock(user_id), self._FileLock(place / ".lock"):
             self._ingest(place)  # only if an earlier add stopped before its session was indexed
-            reply = self.run(place, *self.context_args(query, self.as_of_value(place)))
+            asked_at = None
+            if self.asked_at_mode == "question" and question_date:
+                when = question_time(question_date)
+                if when is not None and self.has_asked_at:
+                    asked_at = _iso(when)  # an older engine has no --asked-at: date by --as-of, as before
+            reply = self.run(place, *self.context_args(query, self.as_of_value(place, question_date), asked_at))
         text = reply.get("text") or ""
         return [text] if text.strip() else []
 

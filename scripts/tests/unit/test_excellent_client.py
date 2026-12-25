@@ -26,6 +26,9 @@ FAKE = textwrap.dedent(r'''
     #!PYTHON
     import json, os, pathlib, sys
     args = sys.argv[1:]
+    if args[-1] == "--help":
+        print("recall context [--as-of <date>]" + ("" if pathlib.Path(sys.argv[0]).with_name("NO_ASKED_AT").exists() else " [--asked-at <date>]"))
+        sys.exit(0)
     assert args[0] == "recall" and args[-1] == "--json", args
     sub, rest = args[1], args[2:-1]
     state = pathlib.Path(os.environ["EXCELLENT_STATE_DIR"])
@@ -33,6 +36,8 @@ FAKE = textwrap.dedent(r'''
     calls = state / "calls.jsonl"
     with calls.open("a") as f:
         f.write(json.dumps([sub] + rest) + "\n")
+    with (state / "env.jsonl").open("a") as f:
+        f.write(json.dumps({k: v for k, v in os.environ.items() if k.startswith("EXCELLENT_") or k in ("SECRET_KEY", "OPENAI_API_KEY")}) + "\n")
     fail = pathlib.Path(sys.argv[0]).with_name("FAIL")
     if fail.exists() and fail.read_text().strip() == sub:
         print(json.dumps({"ok": False, "error": "planted failure"})); sys.exit(1)
@@ -165,6 +170,73 @@ class TestExcellentClient(unittest.TestCase):
         self.assertEqual([c[0] for c in calls], ["ingest", "ingest", "context", "context"])
         self.assertEqual(calls[2], ["context", "--query=Where do I run?", "--scope", "all",
                                     "--as-of", "2024-03-06T09:30:00.000Z"])
+
+    def _one_user(self, client):
+        client.add([{"role": "user", "content": "alpha", "chat_time": "2024-03-01T00:00:00+00:00"}], "u", session_key="s0")
+
+    def test_question_as_of_modes(self):
+        qd = "2024/02/20 (Tue) 09:15"
+        for mode, want in (("question", "2024-02-20T09:15:00.000Z"), ("question-eod", "2024-02-20T23:59:59.000Z")):
+            os.environ["EXCELLENT_AS_OF"] = mode
+            client = ExcellentClient()
+            self._one_user(client) if not client.place("u").exists() else None
+            client.search("alpha", "u", 20, question_date=qd)
+            self.assertEqual(self.calls(client, "u")[-1], ["context", "--query=alpha", "--scope", "all", "--as-of", want])
+            # no question date (BEAM): falls back to one day after the newest message
+            client.search("alpha", "u", 20)
+            self.assertEqual(self.calls(client, "u")[-1][-2:], ["--as-of", "2024-03-02T00:00:00.000Z"])
+            with self.assertRaises(ValueError):
+                client.search("alpha", "u", 20, question_date="not a date")
+        os.environ["EXCELLENT_AS_OF"] = "soon"
+        with self.assertRaises(ValueError):
+            ExcellentClient()
+
+    def test_search_helper_forwards_question_date(self):
+        os.environ["EXCELLENT_AS_OF"] = "question-eod"
+        client = ExcellentClient()
+        self._one_user(client)
+        out = DEFAULT_SEARCH_DISPATCH["excellent"](client, "alpha", "u", 20, question_date="2024/02/20 (Tue) 09:15")
+        self.assertEqual(out[3], "alpha")
+        self.assertIn("2024-02-20T23:59:59.000Z", self.calls(client, "u")[-1])
+
+    def test_asked_at_option_and_old_engine(self):
+        qd = "2024/02/20 (Tue) 09:15"
+        base = ["context", "--query=alpha", "--scope", "all", "--as-of", "2024-03-02T00:00:00.000Z"]
+        client = ExcellentClient()  # default: off
+        self._one_user(client)
+        client.search("alpha", "u", 20, question_date=qd)
+        self.assertEqual(self.calls(client, "u")[-1], base)
+        os.environ["EXCELLENT_ASKED_AT"] = "question"
+        on = ExcellentClient()
+        on.search("alpha", "u", 20, question_date=qd)
+        self.assertEqual(self.calls(on, "u")[-1], base + ["--asked-at", "2024-02-20T09:15:00.000Z"])
+        self.engine.with_name("NO_ASKED_AT").write_text("")
+        old = ExcellentClient()
+        old.search("alpha", "u", 20, question_date=qd)
+        self.assertEqual(self.calls(old, "u")[-1], base)
+        os.environ["EXCELLENT_ASKED_AT"] = "sometimes"
+        with self.assertRaises(ValueError):
+            ExcellentClient()
+
+    def test_excellent_flags_pass_through_and_nothing_else(self):
+        os.environ["EXCELLENT_RECALL_X_CONFLICT_NOTE"] = "1"
+        os.environ["EXCELLENT_TEMPORAL_TODAY"] = "1"
+        os.environ["EXCELLENT_STATE_DIR"] = "/real/state"  # adapter-owned: must not leak through
+        os.environ["EXCELLENT_BUDGET"] = "8000"            # adapter setting: not an engine flag
+        os.environ["OPENAI_API_KEY"] = "sk-must-not-reach-the-engine"
+        os.environ["SECRET_KEY"] = "nope"
+        client = ExcellentClient()
+        self._one_user(client)
+        client.search("alpha", "u", 20)
+        seen = json.loads((client.place("u") / "state" / "env.jsonl").read_text().splitlines()[-1])
+        self.assertEqual(seen["EXCELLENT_RECALL_X_CONFLICT_NOTE"], "1")
+        self.assertEqual(seen["EXCELLENT_TEMPORAL_TODAY"], "1")
+        self.assertNotIn("EXCELLENT_BUDGET", seen)
+        self.assertEqual(seen["EXCELLENT_STATE_DIR"], str(client.place("u") / "state"))
+        self.assertNotIn("OPENAI_API_KEY", seen)
+        self.assertNotIn("SECRET_KEY", seen)
+        record = json.loads((self.work / "engine-env.json").read_text())
+        self.assertEqual(sorted(record["passed_to_engine"]), ["EXCELLENT_RECALL_X_CONFLICT_NOTE", "EXCELLENT_TEMPORAL_TODAY"])
 
     def test_new_session_after_search_is_indexed(self):
         client = ExcellentClient()
